@@ -1,0 +1,6 @@
+region = "us-east-1"
+hosted_zone = "devoops.biz"
+hostname = "web.devoops.biz"
+vpc_cidr = "10.30.0.0/16"
+instance_type = "t3.small"
+repository_ref = "master"

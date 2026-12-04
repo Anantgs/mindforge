@@ -1,0 +1,6 @@
+region = "us-east-1"
+zone_name = "devoops.biz"
+grafana_hostname = "grafana.devoops.biz"
+prometheus_hostname = "prometheus.devoops.biz"
+alertmanager_hostname = "alertmanager.devoops.biz"
+instance_type = "t3.small"

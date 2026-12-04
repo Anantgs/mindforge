@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+retry() {
+  for attempt in $(seq 1 12); do
+    if "$@"; then return 0; fi
+    echo "Attempt $attempt failed; retrying" >&2
+    sleep 15
+  done
+  return 1
+}
+retry dnf install -y git python3 python3-pip
+if ! id webapp >/dev/null 2>&1; then useradd --system --home-dir /opt/single-web-app --shell /sbin/nologin webapp; fi
+retry git clone --branch '${repository_ref}' --single-branch '${repository}' /opt/single-web-app
+python3 -m venv /opt/single-web-app/.venv
+retry /opt/single-web-app/.venv/bin/pip install -r /opt/single-web-app/requirements.txt
+retry /opt/single-web-app/.venv/bin/pip install gunicorn==23.0.0
+mkdir -p /var/log/python-api-logging
+chown -R webapp:webapp /opt/single-web-app /var/log/python-api-logging
+cat > /etc/systemd/system/single-web-app.service <<'UNIT'
+[Unit]
+Description=Python API logging web app
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+User=webapp
+Group=webapp
+WorkingDirectory=/opt/single-web-app
+ExecStart=/opt/single-web-app/.venv/bin/gunicorn --workers 1 --threads 4 --bind 0.0.0.0:8080 app:app
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now single-web-app

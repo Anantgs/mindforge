@@ -1,0 +1,184 @@
+#!/bin/bash
+# Fresh Amazon Linux 2023 x86_64 instances only; not an in-place migration.
+set -euo pipefail
+retry() {
+  local attempt
+  for attempt in $(seq 1 12); do
+    if "$@"; then return 0; fi
+    echo "Attempt $attempt failed; retrying in 15 seconds" >&2
+    sleep 15
+  done
+  return 1
+}
+download_verified() {
+  local url="$1" destination="$2" expected="$3"
+  retry curl -fsSL --connect-timeout 15 --max-time 300 "$url" -o "$destination"
+  echo "$expected  $destination" | sha256sum -c -
+}
+ensure_user() {
+  id "$1" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$1"
+}
+retry dnf install -y tar gzip
+command -v curl >/dev/null || { echo 'curl is missing from the AMI' >&2; exit 1; }
+command -v aws >/dev/null || { echo 'AWS CLI is missing from the AMI' >&2; exit 1; }
+test "$(uname -m)" = x86_64 || { echo 'This bootstrap requires x86_64' >&2; exit 1; }
+WORK_DIR=$(mktemp -d /tmp/monitoring-install.XXXXXX)
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+
+download_verified 'https://github.com/prometheus/node_exporter/releases/download/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz' "$WORK_DIR/node.tar.gz" '6809dd0b3ec45fd6e992c19071d6b5253aed3ead7bf0686885a51d85c6643c66'
+tar -xzf "$WORK_DIR/node.tar.gz" -C "$WORK_DIR"
+install -m 0755 "$WORK_DIR/node_exporter-1.8.2.linux-amd64/node_exporter" /usr/local/bin/node_exporter
+ensure_user node_exporter
+cat > /etc/systemd/system/node-exporter.service <<'UNIT'
+[Unit]
+Description=Prometheus Node Exporter
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+User=node_exporter
+Group=node_exporter
+ExecStart=/usr/local/bin/node_exporter
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+%{ if role == "prometheus1" || role == "prometheus2" ~}
+download_verified 'https://github.com/prometheus/prometheus/releases/download/v2.55.1/prometheus-2.55.1.linux-amd64.tar.gz' "$WORK_DIR/prometheus.tar.gz" '19700bdd42ec31ee162e4079ebda4cd0a44432df4daa637141bdbea4b1cd8927'
+tar -xzf "$WORK_DIR/prometheus.tar.gz" -C "$WORK_DIR"
+install -m 0755 "$WORK_DIR/prometheus-2.55.1.linux-amd64/prometheus" /usr/local/bin/prometheus
+install -m 0755 "$WORK_DIR/prometheus-2.55.1.linux-amd64/promtool" /usr/local/bin/promtool
+ensure_user prometheus
+install -d -o prometheus -g prometheus /var/lib/prometheus
+install -d -m 0755 /etc/prometheus
+cat > /etc/prometheus/prometheus.yml <<'CONFIG'
+global:
+  scrape_interval: 15s
+  external_labels:
+    cluster: monitoring-lab
+    replica: ${role}
+alerting:
+  alert_relabel_configs:
+    - action: labeldrop
+      regex: replica
+  alertmanagers:
+    - static_configs:
+        - targets: ['10.0.10.10:9093']
+rule_files: ['/etc/prometheus/rules.yml']
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ['10.0.10.10:9090', '10.0.11.10:9090']
+  - job_name: node
+    static_configs:
+      - targets: ['10.0.10.10:9100', '10.0.11.10:9100', '10.0.11.20:9100']
+CONFIG
+cat > /etc/prometheus/rules.yml <<'RULES'
+groups:
+  - name: monitoring
+    rules:
+      - alert: MonitoringTargetDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Monitoring target is down'
+RULES
+/usr/local/bin/promtool check config /etc/prometheus/prometheus.yml
+cat > /etc/systemd/system/prometheus.service <<'UNIT'
+[Unit]
+Description=Prometheus
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+User=prometheus
+Group=prometheus
+ExecStart=/usr/local/bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/var/lib/prometheus --storage.tsdb.retention.time=15d
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+%{ endif ~}
+
+%{ if role == "prometheus1" ~}
+download_verified 'https://github.com/prometheus/alertmanager/releases/download/v0.27.0/alertmanager-0.27.0.linux-amd64.tar.gz' "$WORK_DIR/alertmanager.tar.gz" '23c3f5a3c73de91dbaec419f3c492bef636deb02680808e5d842e6553aa16074'
+tar -xzf "$WORK_DIR/alertmanager.tar.gz" -C "$WORK_DIR"
+install -m 0755 "$WORK_DIR/alertmanager-0.27.0.linux-amd64/alertmanager" /usr/local/bin/alertmanager
+install -m 0755 "$WORK_DIR/alertmanager-0.27.0.linux-amd64/amtool" /usr/local/bin/amtool
+ensure_user alertmanager
+install -d -o alertmanager -g alertmanager /var/lib/alertmanager
+install -d -m 0755 /etc/alertmanager
+cat > /etc/alertmanager/alertmanager.yml <<'CONFIG'
+route:
+  receiver: no-notifications
+  group_by: ['alertname', 'job', 'instance']
+receivers:
+  - name: no-notifications
+CONFIG
+/usr/local/bin/amtool check-config /etc/alertmanager/alertmanager.yml
+cat > /etc/systemd/system/alertmanager.service <<'UNIT'
+[Unit]
+Description=Alertmanager
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+User=alertmanager
+Group=alertmanager
+ExecStart=/usr/local/bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml --storage.path=/var/lib/alertmanager
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+%{ endif ~}
+
+%{ if role == "grafana" ~}
+download_verified 'https://dl.grafana.com/oss/release/grafana-11.3.0-1.x86_64.rpm' "$WORK_DIR/grafana.rpm" '0b799e556c8f6f2d0e3185420ec4fd4b7cb2693d29ab2f4bf9f8c37d9bb7b28c'
+retry dnf install -y "$WORK_DIR/grafana.rpm"
+install -d -m 0755 /etc/grafana/provisioning/datasources
+cat > /etc/grafana/provisioning/datasources/prometheus.yml <<'CONFIG'
+apiVersion: 1
+datasources:
+  - name: Prometheus-1
+    uid: prometheus-1
+    type: prometheus
+    access: proxy
+    url: http://10.0.10.10:9090
+    isDefault: true
+  - name: Prometheus-2
+    uid: prometheus-2
+    type: prometheus
+    access: proxy
+    url: http://10.0.11.10:9090
+CONFIG
+umask 077
+for attempt in $(seq 1 30); do
+  if aws secretsmanager get-secret-value --region '${region}' --secret-id '${secret_arn}' --query SecretString --output text > "$WORK_DIR/password"; then break; fi
+  sleep 10
+done
+test -s "$WORK_DIR/password"
+printf 'GF_SECURITY_ADMIN_USER=admin\nGF_SERVER_ROOT_URL=https://${grafana_hostname}/\nGF_USERS_ALLOW_SIGN_UP=false\nGF_AUTH_ANONYMOUS_ENABLED=false\n' > /etc/grafana/lab.env
+printf 'GF_SECURITY_ADMIN_PASSWORD=%s\n' "$(cat "$WORK_DIR/password")" >> /etc/grafana/lab.env
+chmod 600 /etc/grafana/lab.env
+install -d -m 0755 /etc/systemd/system/grafana-server.service.d
+cat > /etc/systemd/system/grafana-server.service.d/lab.conf <<'UNIT'
+[Service]
+EnvironmentFile=/etc/grafana/lab.env
+UNIT
+%{ endif ~}
+systemctl daemon-reload
+systemctl enable --now node-exporter
+%{ if role == "prometheus1" ~}
+systemctl enable --now alertmanager prometheus
+%{ else ~}
+systemctl enable --now ${role == "grafana" ? "grafana-server" : "prometheus"}
+%{ endif ~}
