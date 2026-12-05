@@ -1,0 +1,5 @@
+region            = "us-east-1"
+zone_name         = "devoops.biz"
+hostname          = "commerce.devoops.biz"
+instance_type     = "t3.small"
+db_instance_class = "db.t4g.micro"

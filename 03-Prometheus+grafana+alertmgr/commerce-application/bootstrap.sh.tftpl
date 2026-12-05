@@ -1,0 +1,48 @@
+#!/bin/bash
+set -Eeuo pipefail
+exec > >(tee -a /var/log/commerce-bootstrap.log) 2>&1
+retry() {
+  local attempt
+  for attempt in {1..30}; do
+    "$@" && return 0
+    echo "Attempt $attempt failed; retrying in 20 seconds"
+    sleep 20
+  done
+  return 1
+}
+retry dnf install -y git python3 python3-pip
+retry git clone https://github.com/Anantgs/commerse-rds-project.git /opt/commerce
+python3 -m venv /opt/commerce/.venv
+retry /opt/commerce/.venv/bin/pip install -r /opt/commerce/requirements.txt
+id commerce >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin commerce
+install -d -m 700 /etc/commerce
+umask 077
+retry aws secretsmanager get-secret-value --region '${region}' --secret-id '${secret_arn}' --query SecretString --output text > /etc/commerce/secret.json
+python3 -c 'import json; s=json.load(open("/etc/commerce/secret.json")); open("/etc/commerce/commerce.env", "w").write("DATABASE_URL="+s["database_url"]+"\nSECRET_KEY="+s["secret_key"]+"\n")'
+rm -f /etc/commerce/secret.json
+%{ if initialize ~}
+cd /opt/commerce
+set -a
+source /etc/commerce/commerce.env
+set +a
+retry /opt/commerce/.venv/bin/flask --app app init-db
+%{ endif ~}
+cat > /etc/systemd/system/commerce.service <<'UNIT'
+[Unit]
+Description=Commerce application
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=commerce
+Group=commerce
+WorkingDirectory=/opt/commerce
+EnvironmentFile=/etc/commerce/commerce.env
+ExecStart=/opt/commerce/.venv/bin/gunicorn --workers 1 --threads 4 --bind 0.0.0.0:8000 app:app
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now commerce
+echo 'Commerce bootstrap completed.'
