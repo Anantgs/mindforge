@@ -30,13 +30,3 @@ resource "aws_instance" "servers" {
 ```
 
 ![alt text](image-1.png)
-
-### This is how for_each works internally
-
-```
-for_each = {
-  api    = "t2.micro"
-  worker = "t2.large"
-  cron   = "t2.micro"
-}
-```
